@@ -109,3 +109,39 @@ test('computeStats: não espera doses depois do endDate do tratamento', () => {
   // Janela da semana começa em 02/11; o tratamento só vai até 03/11 (2 dias).
   assert.equal(stats.missedDoses, 2);
 });
+
+test('paused days are not counted as missed doses', () => {
+  const now = new Date('2026-09-09T12:00:00');
+  const medication = {
+    id: 1,
+    scheduleType: 'fixed' as const,
+    intervalHours: null,
+    daysOfWeek: null,
+    fixedTime: '08:00',
+    startDate: new Date('2026-09-01T00:00:00'),
+    // Paused since the 5th and still paused.
+    pauses: [{ start: new Date('2026-09-05T00:00:00'), end: null }],
+  };
+  // Window is the 3rd..9th: doses expected only on the 3rd and 4th.
+  const doses = [
+    { medicationId: 1, takenAt: new Date('2026-09-03T08:00:00') },
+    { medicationId: 1, takenAt: new Date('2026-09-04T08:00:00') },
+  ];
+  const stats = computeStats([medication], doses, now);
+  assert.equal(stats.missedDoses, 0);
+  assert.equal(stats.weeklyAdherenceRate, 100);
+});
+
+test('interval schedule does not expect doses while paused', () => {
+  const now = new Date('2026-09-09T12:00:00');
+  const medication = {
+    id: 1,
+    scheduleType: 'interval' as const,
+    intervalHours: 12,
+    daysOfWeek: null,
+    startDate: new Date('2026-09-09T00:00:00'),
+    pauses: [{ start: new Date('2026-09-09T00:00:00'), end: null }],
+  };
+  const stats = computeStats([medication], [], now);
+  assert.equal(stats.missedDoses, 0);
+});

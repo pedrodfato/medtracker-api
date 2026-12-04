@@ -1,4 +1,5 @@
-import { text, pgTable, serial, integer, timestamp, boolean, pgEnum, uniqueIndex } from 'drizzle-orm/pg-core';
+import { text, pgTable, serial, integer, timestamp, boolean, pgEnum, uniqueIndex, index } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
 
 export const scheduleTypeEnum = pgEnum('schedule_type', ['fixed', 'interval', 'weekly']);
 
@@ -77,6 +78,18 @@ export const doses_history = pgTable('doses_history', {
 	  takenAt: timestamp('taken_at').notNull(),
 	  userId: text("user_id").notNull().references(() => user.id, { onDelete: "cascade" }),
 });
+
+export const medication_pauses = pgTable('medication_pauses', {
+  id: serial('id').primaryKey(),
+  medicationId: integer('medication_id').notNull().references(() => medications.id, { onDelete: "cascade" }),
+  userId: text("user_id").notNull().references(() => user.id, { onDelete: "cascade" }),
+  pausedAt: timestamp('paused_at').notNull(),
+  resumedAt: timestamp('resumed_at'),
+}, (table) => [
+  index('medication_pauses_user_idx').on(table.userId),
+  // At most one running pause per medication.
+  uniqueIndex('medication_pauses_open_idx').on(table.medicationId).where(sql`${table.resumedAt} is null`),
+]);
 
 export const reminders_sent = pgTable('reminders_sent', {
   id: serial('id').primaryKey(),

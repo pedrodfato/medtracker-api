@@ -1,5 +1,6 @@
 import { dateKey } from './stats.js';
 import { fromProcessZone, toProcessZone } from './timezone.js';
+import { isPausedAt, type Pause } from './pauses.js';
 
 export const MAX_DURATION_DAYS = 365;
 
@@ -12,6 +13,7 @@ export type SummaryMedication = {
   daysOfWeek: number[] | null;
   startDate: Date;
   endDate: Date;
+  pauses?: Pause[];
 };
 export type SummaryDose = { takenAt: Date };
 export type MissedDay = { date: string; missed: number; expected: number };
@@ -54,10 +56,16 @@ function dayStartMs(d: Date): number {
   return copy.getTime();
 }
 
-// Every dose the schedule expects between startDate and `until`, oldest first.
+// Every dose the schedule expects between startDate and `until`, oldest first,
+// leaving out the ones that fall while the medication was paused.
+function expectedSlots(m: Schedule, until: Date): Date[] {
+  const slots = scheduledSlots(m, until);
+  return m.pauses?.length ? slots.filter((slot) => !isPausedAt(m.pauses, slot)) : slots;
+}
+
 // Mirrors nextDose.ts: with no dose taken yet, the first one is the first slot
 // at or after startDate. Interval slots are always anchored on startDate.
-function expectedSlots(m: Schedule, until: Date): Date[] {
+function scheduledSlots(m: Schedule, until: Date): Date[] {
   const slots: Date[] = [];
   const startMs = m.startDate.getTime();
   const endMs = until.getTime();

@@ -1,3 +1,5 @@
+import { isPausedAt, type Pause } from './pauses.js';
+
 export type StatsMedication = {
   id: number;
   scheduleType: 'fixed' | 'interval' | 'weekly';
@@ -5,7 +7,22 @@ export type StatsMedication = {
   daysOfWeek: number[] | null;
   startDate: Date;
   endDate?: Date | null;
+  fixedTime?: string | null;
+  pauses?: Pause[];
 };
+
+const HOUR_MS = 60 * 60 * 1000;
+
+// Paused time between `from` and `until`, in hours.
+function pausedHours(pauses: Pause[], from: Date, until: Date): number {
+  let total = 0;
+  for (const p of pauses) {
+    const start = Math.max(p.start.getTime(), from.getTime());
+    const end = Math.min(p.end ? p.end.getTime() : Infinity, until.getTime());
+    if (end > start) total += end - start;
+  }
+  return total / HOUR_MS;
+}
 export type StatsDose = { medicationId: number; takenAt: Date };
 export type Stats = {
   currentStreak: number;
@@ -50,23 +67,31 @@ function expectedDosesInWindow(medication: StatsMedication, windowStart: Date, n
 
   const daysInWindow = daysBetweenInclusive(effectiveStart, until);
 
-  if (medication.scheduleType === 'fixed') return daysInWindow;
+  const pauses = medication.pauses ?? [];
 
-  if (medication.scheduleType === 'weekly') {
-    if (!medication.daysOfWeek || medication.daysOfWeek.length === 0) return 0;
+  if (medication.scheduleType === 'fixed' && pauses.length === 0) return daysInWindow;
+
+  if (medication.scheduleType === 'fixed' || medication.scheduleType === 'weekly') {
+    if (medication.scheduleType === 'weekly' && (!medication.daysOfWeek || medication.daysOfWeek.length === 0)) return 0;
+    const [hours = 12, minutes = 0] = medication.fixedTime ? medication.fixedTime.split(':').map(Number) : [];
     let count = 0;
     const cursor = new Date(effectiveStart);
     cursor.setHours(0, 0, 0, 0);
     for (let i = 0; i < daysInWindow; i++) {
-      if (medication.daysOfWeek.includes(cursor.getDay())) count += 1;
+      const scheduled = medication.scheduleType === 'fixed' || medication.daysOfWeek!.includes(cursor.getDay());
+      // A day's dose is not expected if it falls while the medication was paused.
+      const slot = new Date(cursor);
+      slot.setHours(hours, minutes, 0, 0);
+      if (scheduled && !isPausedAt(pauses, slot)) count += 1;
       cursor.setDate(cursor.getDate() + 1);
     }
     return count;
   }
 
   if (medication.scheduleType === 'interval' && medication.intervalHours) {
-    const hoursInWindow = (until.getTime() - effectiveStart.getTime()) / (60 * 60 * 1000);
-    return Math.floor(hoursInWindow / medication.intervalHours);
+    const hoursInWindow = (until.getTime() - effectiveStart.getTime()) / HOUR_MS
+      - pausedHours(pauses, effectiveStart, until);
+    return Math.max(Math.floor(hoursInWindow / medication.intervalHours), 0);
   }
 
   return 0;

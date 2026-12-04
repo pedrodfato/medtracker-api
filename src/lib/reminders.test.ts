@@ -209,3 +209,8 @@ test('horário depois do fim do tratamento não gera lembrete', () => {
   );
   assert.equal(result.length, 0);
 });
+
+test('pausado: não manda lembrete', () => {
+  const paused = { ...candidate({ lastDoseTakenAt: at('2026-11-02T14:01:00-03:00') }), paused: true };
+  assert.deepEqual(findDueReminders([paused], at('2026-11-03T13:52:00-03:00')), []);
+});

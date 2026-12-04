@@ -21,6 +21,8 @@ export type ReminderCandidate = {
     startDate: Date;
     endDate: Date | null;
   };
+  // A paused medication gets no reminders until it is resumed.
+  paused?: boolean;
   lastDoseTakenAt: Date | null;
   user: {
     id: string;
@@ -85,6 +87,7 @@ export function findDueReminders(candidates: ReminderCandidate[], now: Date): Du
   for (const candidate of candidates) {
     const { medication, lastDoseTakenAt, user } = candidate;
     if (!user.reminderEnabled) continue;
+    if (candidate.paused) continue;
     if (medication.endDate && medication.endDate.getTime() < now.getTime()) continue;
 
     const leadMs = normalizeLeadMinutes(user.reminderLeadMinutes) * MINUTE;

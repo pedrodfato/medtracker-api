@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { db } from '../db.js';
-import { doses_history, medications, reminders_sent, user } from '../schema.js';
-import { eq, inArray, max } from 'drizzle-orm';
+import { doses_history, medication_pauses, medications, reminders_sent, user } from '../schema.js';
+import { and, eq, inArray, isNull, max } from 'drizzle-orm';
 import { findDueReminders, type ReminderCandidate } from '../lib/reminders.js';
 import { sendDoseReminder } from '../lib/email.js';
 
@@ -42,9 +42,15 @@ export async function cronRoutes(app: FastifyInstance) {
 
         const lastTakenByMedication = new Map(lastDoses.map((dose) => [dose.medicationId, dose.lastTakenAt]));
 
+        const runningPauses = medicationIds.length === 0 ? [] : await db.select({ medicationId: medication_pauses.medicationId })
+            .from(medication_pauses)
+            .where(and(inArray(medication_pauses.medicationId, medicationIds), isNull(medication_pauses.resumedAt)));
+        const pausedMedicationIds = new Set(runningPauses.map((p) => p.medicationId));
+
         const candidates: ReminderCandidate[] = rows.map((row) => ({
             medication: row.medication,
             lastDoseTakenAt: lastTakenByMedication.get(row.medication.id) ?? null,
+            paused: pausedMedicationIds.has(row.medication.id),
             user: row.user,
         }));
 

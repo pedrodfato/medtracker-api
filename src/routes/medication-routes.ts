@@ -1,10 +1,10 @@
 import type {FastifyInstance} from 'fastify';
 import { db } from '../db.js';
-import { doses_history, medications } from '../schema.js';
+import { doses_history, medication_pauses, medications } from '../schema.js';
 import { verifySession } from '../middlewares/auth-middleware.js';
 import { auth } from '../lib/auth.js';
 import { get } from 'node:http';
-import { eq, and, desc, count } from 'drizzle-orm';
+import { eq, and, desc, count, isNull } from 'drizzle-orm';
 import { computeNextAllowedDoseAt, computeNextDueAt, driftedWeeklyDaysOfWeek } from '../lib/nextDose.js';
 import { computeStats } from '../lib/stats.js';
 import {
@@ -18,6 +18,7 @@ import {
 } from '../lib/treatmentSummary.js';
 import { categoryForForm, parseMedicationColor, parseMedicationForm } from '../lib/medicationAppearance.js';
 import { resolveTakenAt } from '../lib/takenAt.js';
+import { openPause, type Pause } from '../lib/pauses.js';
 import { offsetDiffMinutes, toProcessZone, fromProcessZone, DEFAULT_TIMEZONE } from '../lib/timezone.js';
 
 // Optional `form`/`color` in a create or edit body: absent means "keep the default/current".
@@ -28,6 +29,26 @@ function parseAppearance(body: unknown) {
     const color = rawColor === undefined ? null : parseMedicationColor(rawColor);
     if (rawColor !== undefined && color === null) return { error: 'Cor do remédio inválida.' } as const;
     return { form, color };
+}
+
+// Every pause of the user's medications (or of one medication), in the process zone.
+async function loadPauses(userId: string, diff: number, medicationId?: number): Promise<Map<number, Pause[]>> {
+    const rows = await db.select()
+        .from(medication_pauses)
+        .where(medicationId === undefined
+            ? eq(medication_pauses.userId, userId)
+            : and(eq(medication_pauses.userId, userId), eq(medication_pauses.medicationId, medicationId)));
+    const byMedication = new Map<number, Pause[]>();
+    for (const row of rows) {
+        const pause = {
+            start: toProcessZone(row.pausedAt, diff),
+            end: row.resumedAt ? toProcessZone(row.resumedAt, diff) : null,
+        };
+        const list = byMedication.get(row.medicationId);
+        if (list) list.push(pause);
+        else byMedication.set(row.medicationId, [pause]);
+    }
+    return byMedication;
 }
 
 export async function medicationsRoutes(app: FastifyInstance) {
@@ -102,6 +123,7 @@ const session = await auth.api.getSession({ headers: request.headers as any });
 
         // One query for every dose of the user, grouped by medication.
         const userDoses = await db.select().from(doses_history).where(eq(doses_history.userId, userId));
+        const pausesByMedication = await loadPauses(userId, diff);
         const dosesByMedication = new Map<number, typeof userDoses>();
         for (const dose of userDoses) {
             const list = dosesByMedication.get(dose.medicationId);
@@ -111,6 +133,8 @@ const session = await auth.api.getSession({ headers: request.headers as any });
 
         const enrichedMeds = userMeds.map((med) => {
             const medDoses = dosesByMedication.get(med.id) ?? [];
+            const pauses = pausesByMedication.get(med.id) ?? [];
+            const runningPause = openPause(pauses);
             const lastDose = medDoses.reduce<(typeof medDoses)[number] | undefined>(
                 (latest, dose) => (!latest || dose.takenAt.getTime() > latest.takenAt.getTime() ? dose : latest),
                 undefined,
@@ -142,11 +166,13 @@ const session = await auth.api.getSession({ headers: request.headers as any });
                         daysOfWeek: med.daysOfWeek,
                         startDate: toProcessZone(med.startDate, diff),
                         endDate: toProcessZone(med.endDate, diff),
+                        pauses,
                     },
                     medDoses.map((d) => ({ takenAt: toProcessZone(d.takenAt, diff) })),
                 );
                 // Treatment is over once its last expected dose time has passed.
-                completed = toProcessZone(new Date(), diff).getTime() > summary.readyAt.getTime();
+                // A paused one is waiting to be resumed, not over.
+                completed = !runningPause && toProcessZone(new Date(), diff).getTime() > summary.readyAt.getTime();
                 if (completed) {
                     treatmentSummary = {
                         expected: summary.expected,
@@ -167,6 +193,7 @@ const session = await auth.api.getSession({ headers: request.headers as any });
                         intervalHours: med.intervalHours,
                         daysOfWeek: med.daysOfWeek,
                         startDate: toProcessZone(med.startDate, diff),
+                        pauses,
                     },
                     medDoses.map((d) => ({ takenAt: toProcessZone(d.takenAt, diff) })),
                     toProcessZone(new Date(), diff),
@@ -175,7 +202,8 @@ const session = await auth.api.getSession({ headers: request.headers as any });
 
             return {
                 ...med,
-                nextDoseAt: completed ? null : nextDoseAt,
+                nextDoseAt: completed || runningPause ? null : nextDoseAt,
+                pausedAt: runningPause ? fromProcessZone(runningPause.start, diff).toISOString() : null,
                 lastTakenAt: lastDose ? lastDose.takenAt.toISOString() : null,
                 durationDays,
                 completed,
@@ -214,6 +242,13 @@ const session = await auth.api.getSession({ headers: request.headers as any });
 
         if (!medication) {
             return reply.status(404).send({ error: 'Medicamento não encontrado' });
+        }
+
+        const [runningPause] = await db.select({ id: medication_pauses.id })
+            .from(medication_pauses)
+            .where(and(eq(medication_pauses.medicationId, medicationId), isNull(medication_pauses.resumedAt)));
+        if (runningPause) {
+            return reply.status(409).send({ error: 'Este remédio está pausado. Retome antes de registrar uma dose.' });
         }
 
         const [lastDose] = await db.select()
@@ -411,6 +446,7 @@ const session = await auth.api.getSession({ headers: request.headers as any });
                 .from(doses_history)
                 .where(eq(doses_history.medicationId, medicationId));
 
+            const pauses = (await loadPauses(userId, diff, medicationId)).get(medicationId) ?? [];
             const startLocal = toProcessZone(medication.startDate, diff);
             const nowLocal = toProcessZone(new Date(), diff);
             const endLocal = medication.endDate ? toProcessZone(medication.endDate, diff) : null;
@@ -424,6 +460,7 @@ const session = await auth.api.getSession({ headers: request.headers as any });
                     intervalHours: medication.intervalHours,
                     daysOfWeek: medication.daysOfWeek,
                     startDate: startLocal,
+                    pauses,
                 },
                 medDoses.map((d) => ({ takenAt: toProcessZone(d.takenAt, diff) })),
                 startLocal,
@@ -477,6 +514,83 @@ const session = await auth.api.getSession({ headers: request.headers as any });
         }
     })
 
+    // Pausing keeps the medication and its settings but stops expecting doses
+    // and sending reminders until it is resumed.
+    app.post('/medications/:id/pause', {preHandler: [verifySession]}, async (request, reply) => {
+        const {id} = request.params as {id: string};
+        const medicationId = Number(id);
+
+        if (Number.isNaN(medicationId)) {
+            return reply.status(400).send({ error: 'Invalid medication id' });
+        }
+
+        const session = await auth.api.getSession({headers: request.headers as any});
+
+        if (!session || !session.user) {
+            return reply.status(401).send({ error: 'Unauthorized' });
+        }
+
+        const userId = session.user.id;
+
+        const [medication] = await db.select({ id: medications.id })
+            .from(medications)
+            .where(and(eq(medications.id, medicationId), eq(medications.userId, userId)));
+
+        if (!medication) {
+            return reply.status(404).send({ error: 'Medicamento não encontrado' });
+        }
+
+        try {
+            // The partial unique index allows a single running pause per medication.
+            const [created] = await db.insert(medication_pauses)
+                .values({ medicationId, userId, pausedAt: new Date() })
+                .onConflictDoNothing()
+                .returning({ id: medication_pauses.id });
+
+            if (!created) {
+                return reply.status(409).send({ error: 'Este remédio já está pausado.' });
+            }
+            return reply.status(200).send({ message: 'Remédio pausado.' });
+        } catch (error) {
+            console.error('Erro ao pausar o remédio:', error);
+            return reply.status(500).send({ error: 'Ocorreu um erro ao pausar o remédio.' });
+        }
+    })
+
+    app.post('/medications/:id/resume', {preHandler: [verifySession]}, async (request, reply) => {
+        const {id} = request.params as {id: string};
+        const medicationId = Number(id);
+
+        if (Number.isNaN(medicationId)) {
+            return reply.status(400).send({ error: 'Invalid medication id' });
+        }
+
+        const session = await auth.api.getSession({headers: request.headers as any});
+
+        if (!session || !session.user) {
+            return reply.status(401).send({ error: 'Unauthorized' });
+        }
+
+        try {
+            const updated = await db.update(medication_pauses)
+                .set({ resumedAt: new Date() })
+                .where(and(
+                    eq(medication_pauses.medicationId, medicationId),
+                    eq(medication_pauses.userId, session.user.id),
+                    isNull(medication_pauses.resumedAt),
+                ))
+                .returning({ id: medication_pauses.id });
+
+            if (updated.length === 0) {
+                return reply.status(409).send({ error: 'Este remédio não está pausado.' });
+            }
+            return reply.status(200).send({ message: 'Remédio retomado.' });
+        } catch (error) {
+            console.error('Erro ao retomar o remédio:', error);
+            return reply.status(500).send({ error: 'Ocorreu um erro ao retomar o remédio.' });
+        }
+    })
+
     app.delete('/medications/:id', {preHandler: [verifySession]}, async (request, reply) => {
         const {id} = request.params as {id: string};
         const medicationId = Number(id);
@@ -522,6 +636,7 @@ const session = await auth.api.getSession({ headers: request.headers as any });
         try {
             const userMeds = await db.select().from(medications).where(eq(medications.userId, userId));
             const userDoses = await db.select().from(doses_history).where(eq(doses_history.userId, userId));
+            const pausesByMedication = await loadPauses(userId, diff);
             const now = toProcessZone(new Date(), diff);
 
             const toStatsMedication = (m: typeof userMeds[number]) => ({
@@ -531,6 +646,8 @@ const session = await auth.api.getSession({ headers: request.headers as any });
                 daysOfWeek: m.daysOfWeek,
                 startDate: toProcessZone(m.startDate, diff),
                 endDate: m.endDate ? toProcessZone(m.endDate, diff) : null,
+                fixedTime: m.fixedTime,
+                pauses: pausesByMedication.get(m.id) ?? [],
             });
             const toStatsDose = (d: typeof userDoses[number]) => ({ medicationId: d.medicationId, takenAt: toProcessZone(d.takenAt, diff) });
 

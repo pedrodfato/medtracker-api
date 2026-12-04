@@ -157,3 +157,20 @@ test('sem nenhuma dose prevista: perfeito e pronto no fim do período', () => {
   assert.equal(summary.perfect, true);
   assert.equal(summary.readyAt.getTime(), m.endDate.getTime());
 });
+
+test('pausa: doses do período pausado não contam como esperadas nem perdidas', () => {
+  const m = med('2026-12-01T07:00:00', 5, {
+    pauses: [{ start: at('2026-12-02T00:00:00'), end: at('2026-12-04T00:00:00') }],
+  });
+  const s = computeTreatmentSummary(m, doses('2026-12-01T08:00:00', '2026-12-04T08:00:00', '2026-12-05T08:00:00'));
+  assert.equal(s.expected, 3);
+  assert.equal(s.taken, 3);
+  assert.equal(s.perfect, true);
+});
+
+test('pausa em aberto: nada é esperado depois do início da pausa', () => {
+  const m = med('2026-12-01T07:00:00', 5, { pauses: [{ start: at('2026-12-02T12:00:00'), end: null }] });
+  const s = computeTreatmentSummary(m, doses('2026-12-01T08:00:00', '2026-12-02T08:00:00'));
+  assert.equal(s.expected, 2);
+  assert.equal(s.perfect, true);
+});
